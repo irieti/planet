@@ -1,0 +1,535 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Particle Planet — Hand Controlled</title>
+<style>
+  :root{
+    --ink:#dfe9ff;
+    --dim:#7d8db0;
+    --glow:#6ea8ff;
+  }
+  *{margin:0;padding:0;box-sizing:border-box}
+  html,body{width:100%;height:100%;overflow:hidden;background:#000}
+  body{font-family:'SF Mono','Cascadia Code','JetBrains Mono',Menlo,Consolas,monospace;color:var(--ink)}
+
+  #scene{position:fixed;inset:0;display:block}
+  #hand-layer{position:fixed;inset:0;pointer-events:none;z-index:3}
+
+  #vignette{position:fixed;inset:0;pointer-events:none;z-index:4;
+    background:radial-gradient(ellipse at center, transparent 60%, rgba(0,0,0,.35) 100%);}
+
+  #video{position:fixed;top:0;left:0;width:2px;height:2px;opacity:0;pointer-events:none}
+
+  #permission{
+    position:fixed;inset:0;z-index:10;display:flex;flex-direction:column;gap:14px;
+    align-items:center;justify-content:center;background:rgba(0,2,8,.82);
+    backdrop-filter:blur(6px);text-align:center;padding:24px;
+    transition:opacity .8s ease;
+  }
+  #permission.hidden{opacity:0;pointer-events:none}
+  #permission .orb{
+    width:64px;height:64px;border-radius:50%;
+    background:radial-gradient(circle at 35% 35%, #bcd4ff, #3a6cff 55%, transparent 75%);
+    box-shadow:0 0 40px 8px rgba(90,140,255,.45), 0 0 120px 30px rgba(60,100,255,.18);
+    animation:pulse 2.4s ease-in-out infinite;
+  }
+  @keyframes pulse{0%,100%{transform:scale(1);opacity:.9}50%{transform:scale(1.08);opacity:1}}
+  #permission h1{font-size:15px;font-weight:500;letter-spacing:.18em;text-transform:uppercase}
+  #permission p{font-size:12px;color:var(--dim);max-width:420px;line-height:1.7}
+  #permission .err{color:#ff8a8a;display:none}
+
+  #hint{
+    position:fixed;left:50%;bottom:26px;transform:translateX(-50%);z-index:5;
+    font-size:12px;letter-spacing:.08em;color:var(--dim);white-space:nowrap;
+    padding:9px 18px;border:1px solid rgba(130,160,220,.18);border-radius:999px;
+    background:rgba(4,8,20,.55);backdrop-filter:blur(4px);
+    opacity:0;transition:opacity 1.2s ease;
+  }
+  #hint.show{opacity:1}
+  #hint b{color:var(--ink);font-weight:500}
+
+  #status{
+    position:fixed;top:20px;left:22px;z-index:5;font-size:10px;letter-spacing:.22em;
+    text-transform:uppercase;color:var(--dim);display:flex;align-items:center;gap:8px;
+  }
+  #status .dot{width:6px;height:6px;border-radius:50%;background:#3a4767;transition:background .4s,box-shadow .4s}
+  #status.tracking .dot{background:var(--glow);box-shadow:0 0 8px var(--glow)}
+
+  @media (prefers-reduced-motion: reduce){
+    #permission .orb{animation:none}
+  }
+</style>
+</head>
+<body>
+
+<canvas id="scene"></canvas>
+<canvas id="hand-layer"></canvas>
+<div id="vignette"></div>
+<video id="video" autoplay muted playsinline></video>
+
+<div id="permission">
+  <div class="orb"></div>
+  <h1>Particle Planet</h1>
+  <p>Allow camera access to pilot the planet with your hand.<br>Nothing is recorded — tracking runs entirely in your browser.</p>
+  <p class="err" id="cam-error">Camera unavailable. Check permissions and reload.</p>
+</div>
+
+<div id="status"><span class="dot"></span><span id="status-text">searching for hand</span></div>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+
+<script>
+'use strict';
+
+const canvas   = document.getElementById('scene');
+const renderer = new THREE.WebGLRenderer({canvas, antialias:false, powerPreference:'high-performance'});
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+
+const scene  = new THREE.Scene();
+const camera = new THREE.PerspectiveCamera(50, innerWidth/innerHeight, 0.1, 100);
+camera.position.set(0, 0.35, 6.2);
+camera.lookAt(0, 0, 0);
+
+/* soft airy sprite — hazy halo, gentle core */
+function makeSprite(){
+  const s = 128, c = document.createElement('canvas');
+  c.width = c.height = s;
+  const g = c.getContext('2d');
+  const grd = g.createRadialGradient(s/2, s/2, 0, s/2, s/2, s/2);
+  grd.addColorStop(0.0,  'rgba(255,255,255,0.85)');
+  grd.addColorStop(0.15, 'rgba(255,255,255,0.6)');
+  grd.addColorStop(0.40, 'rgba(200,220,255,0.35)');
+  grd.addColorStop(0.70, 'rgba(150,180,255,0.15)');
+  grd.addColorStop(1.0,  'rgba(0,0,0,0)');
+  g.fillStyle = grd;
+  g.fillRect(0,0,s,s);
+  const tex = new THREE.CanvasTexture(c);
+  tex.minFilter = THREE.LinearFilter;
+  return tex;
+}
+const spriteTex = makeSprite();
+
+
+const starGroup = new THREE.Group();
+{
+  const N = 2000;
+  const pos = new Float32Array(N*3);
+  for(let i=0;i<N;i++){
+    const r = 14 + Math.random()*26;
+    const t = Math.random()*Math.PI*2;
+    const p = Math.acos(2*Math.random()-1);
+    pos[i*3]   = r*Math.sin(p)*Math.cos(t);
+    pos[i*3+1] = r*Math.sin(p)*Math.sin(t);
+    pos[i*3+2] = r*Math.cos(p);
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos,3));
+  const mat = new THREE.PointsMaterial({
+    size:0.055, map:spriteTex, transparent:true, opacity:0.55,
+    color:0x9db4e8, blending:THREE.AdditiveBlending, depthWrite:false, sizeAttenuation:true
+  });
+  starGroup.add(new THREE.Points(geo, mat));
+  scene.add(starGroup);
+}
+
+/* ============================================================
+   3 · PLANET + RING
+============================================================ */
+const PLANET_COUNT = 80000;
+const RING_COUNT   = 14000;
+const TOTAL        = PLANET_COUNT + RING_COUNT;
+
+const basePos = new Float32Array(TOTAL*3);
+const rand3   = new Float32Array(TOTAL*3);
+const sizes   = new Float32Array(TOTAL);
+const kinds   = new Float32Array(TOTAL);
+
+{
+  const GA = Math.PI * (3 - Math.sqrt(5));
+  const R  = 1.35;
+  for(let i=0;i<PLANET_COUNT;i++){
+    const y = 1 - (i / (PLANET_COUNT-1)) * 2;
+    const rad = Math.sqrt(1 - y*y);
+    const th  = GA * i;
+    basePos[i*3]   = Math.cos(th)*rad*R;
+    basePos[i*3+1] = y*R;
+    basePos[i*3+2] = Math.sin(th)*rad*R;
+    sizes[i] = 0.55 + Math.random()*0.8;
+    kinds[i] = 0;
+  }
+  for(let j=0;j<RING_COUNT;j++){
+    const i = PLANET_COUNT + j;
+    const t = Math.random()*Math.PI*2;
+    const band = Math.random();
+    const rr = band < 0.6
+      ? 1.95 + Math.random()*0.35
+      : 2.42 + Math.random()*0.45;
+    basePos[i*3]   = Math.cos(t)*rr;
+    basePos[i*3+1] = (Math.random()-0.5)*0.045;
+    basePos[i*3+2] = Math.sin(t)*rr;
+    sizes[i] = 0.4 + Math.random()*0.55;
+    kinds[i] = 1;
+  }
+  for(let i=0;i<TOTAL*3;i++) rand3[i] = Math.random();
+}
+
+const uniforms = {
+    uTime: { value: 0 },
+    uCollapse: { value: 0 },
+    uExplode: { value: 0 },
+    uPinch: { value: 0 },
+    uPinchPos: { value: new THREE.Vector3() },
+    uGlow: { value: 1 },
+    uTex: { value: spriteTex },
+    uPR: { value: Math.min(devicePixelRatio,2) }
+};
+
+const vert = /* glsl */`
+attribute vec3 aRand;
+attribute float aSize;
+attribute float aKind;
+
+uniform float uTime;
+uniform float uCollapse;
+uniform float uExplode;
+uniform float uPinch;
+uniform float uPR;
+uniform vec3 uPinchPos;
+
+varying float vHue;
+varying float vSeed;
+varying float vFade;
+varying float vAlpha;
+
+void main(){
+
+    vec3 p = position;
+    vec3 dir = normalize(position);
+
+    p += dir * sin(uTime * 0.9 + aRand.y * 6.2831) * 0.012;
+
+    if(aKind > 0.5){
+        float a = uTime * 0.05 * (0.6 + aRand.z * 0.8);
+        float ca = cos(a);
+        float sa = sin(a);
+        p = vec3(
+            p.x * ca - p.z * sa,
+            p.y,
+            p.x * sa + p.z * ca
+        );
+        dir = normalize(p);
+    }
+
+    /* collapse — tight nebula core (r ≈ 0.30–0.58), reads as a
+       distinct dense ball but stays dim & airy via fade below */
+    p = mix(p, dir * (0.30 + aRand.x * 0.28), uCollapse);
+
+    /* explode — big but stays framed on screen */
+    vec3 scatter = normalize(aRand - 0.5 + dir * 0.35);
+    p += scatter * uExplode * (2.2 + aRand.x * 4.8);
+
+    /* pinch gravity well */
+    vec3 toPinch = uPinchPos - p;
+    p += toPinch * uPinch * (0.55 + 0.45 * aRand.z);
+
+    vec4 mv = modelViewMatrix * vec4(p,1.0);
+    gl_Position = projectionMatrix * mv;
+
+    /* moderate size variance — big enough to feel organic,
+       small enough that overlaps don't bloom to white */
+    float sizeVar = mix(0.6, 1.9, aRand.z);
+
+    gl_PointSize =
+        aSize * sizeVar * uPR * (30.0 / -mv.z)
+        * mix(0.78, 1.0, aKind)      /* planet points smaller than ring */
+        * (1.0 + uExplode * 0.5)     /* airy grow when scattered  */
+        * (1.0 - uCollapse * 0.35);  /* shrink when packed tight  */
+
+    /* color seed, biased toward the cool end so blue/white
+       dominates and gold/coral stays an accent */
+    vHue  = pow(aRand.y, 1.5);
+    vSeed = aRand.x;
+
+    /* KEY anti-blowout: when collapsed, per-particle energy drops
+       so 80k overlapping points sum to a soft ember, not white */
+    vFade =
+        (1.0 - uCollapse * 0.60) *
+        (1.0 - uExplode  * 0.30 * aRand.y);
+
+    /* TUNING KNOB — per-particle alpha by kind.
+       The sphere has 80k sprites stacked ~40 deep on screen, the ring
+       only a few, so the sphere must be far more transparent per point
+       or it sums to a white disk. Raise 0.14 if the planet feels too dim. */
+    vAlpha = mix(0.14, 0.50, aKind);
+
+    /* explosion spreads particles apart → fewer overlaps → restore
+       some alpha so the scattered cloud doesn't vanish */
+    vAlpha = mix(vAlpha, 0.40, uExplode * (1.0 - aKind));
+}
+`;
+
+const frag = /* glsl */`
+  uniform sampler2D uTex;
+  uniform float uGlow;
+  uniform float uTime;
+
+  varying float vHue;
+  varying float vSeed;
+  varying float vFade;
+  varying float vAlpha;
+
+  void main(){
+    float a = texture2D(uTex, gl_PointCoord).a;
+    if(a < 0.02) discard;
+
+    /* spectral palette, cool → warm */
+    vec3 O_STAR = vec3(0.55, 0.72, 1.00);
+    vec3 B_STAR = vec3(0.70, 0.84, 1.00);
+    vec3 A_STAR = vec3(0.93, 0.96, 1.00);
+    vec3 F_STAR = vec3(1.00, 0.97, 0.88);
+    vec3 G_STAR = vec3(1.00, 0.90, 0.66);
+    vec3 K_STAR = vec3(1.00, 0.74, 0.50);
+    vec3 M_STAR = vec3(1.00, 0.52, 0.42);
+
+    float h  = vHue * 6.0;
+    float id = floor(h);
+    float t  = fract(h);
+
+    vec3 col;
+    if(id < 1.0)      col = mix(O_STAR, B_STAR, t);
+    else if(id < 2.0) col = mix(B_STAR, A_STAR, t);
+    else if(id < 3.0) col = mix(A_STAR, F_STAR, t);
+    else if(id < 4.0) col = mix(F_STAR, G_STAR, t);
+    else if(id < 5.0) col = mix(G_STAR, K_STAR, t);
+    else              col = mix(K_STAR, M_STAR, t);
+
+    /* saturation boost — additive stacking averages colors toward
+       white, so push hues harder to survive the blend */
+    float lum = dot(col, vec3(0.299, 0.587, 0.114));
+    col = max(mix(vec3(lum), col, 1.45), 0.0);
+
+    /* real animated twinkle (time-driven, per-particle phase) */
+    float sparkle = 0.78 + 0.22 * sin(uTime * 2.5 + vSeed * 157.0);
+    col *= sparkle * uGlow;
+
+    /* low alpha = airy; brightness comes from additive layering,
+       never from multiplying alpha by an intensity factor */
+    float alpha = a * vAlpha * vFade;
+
+    gl_FragColor = vec4(col, alpha);
+  }
+`;
+
+const planetGeo = new THREE.BufferGeometry();
+planetGeo.setAttribute('position', new THREE.BufferAttribute(basePos,3));
+planetGeo.setAttribute('aRand',    new THREE.BufferAttribute(rand3,3));
+planetGeo.setAttribute('aSize',    new THREE.BufferAttribute(sizes,1));
+planetGeo.setAttribute('aKind',    new THREE.BufferAttribute(kinds,1));
+
+const planetMat = new THREE.ShaderMaterial({
+  uniforms, vertexShader:vert, fragmentShader:frag,
+  transparent:true, depthWrite:false, blending:THREE.AdditiveBlending
+});
+
+const planet = new THREE.Points(planetGeo, planetMat);
+const planetGroup = new THREE.Group();
+planetGroup.add(planet);
+planetGroup.rotation.z = -0.16;
+planetGroup.rotation.x =  0.28;
+scene.add(planetGroup);
+
+
+const LERP = 0.18;
+const ctl = {
+  open:     .5, openT:     .5,
+  pinch:     0, pinchT:     0,
+  rotX:      0, rotXT:      0,
+  rotY:      0, rotYT:      0,
+  zoom:      1, zoomT:      1,
+  pinchPos:  new THREE.Vector3(),
+  pinchPosT: new THREE.Vector3(),
+};
+let autoSpin = 0;
+let lastHandTime = -1e9;
+
+const lerp = (a,b,t)=>a+(b-a)*t;
+const clamp01 = v=>Math.max(0,Math.min(1,v));
+
+const _v = new THREE.Vector3();
+function screenToWorld(nx, ny, out){
+  _v.set(nx*2-1, -(ny*2-1), 0.5).unproject(camera);
+  _v.sub(camera.position).normalize();
+  const t = -camera.position.z / _v.z;
+  out.copy(camera.position).addScaledVector(_v, t);
+}
+
+
+
+const video     = document.getElementById('video');
+const handCanvas= document.getElementById('hand-layer');
+const hctx      = handCanvas.getContext('2d');
+const statusEl  = document.getElementById('status');
+const statusTxt = document.getElementById('status-text');
+const FINGERTIPS = [4,8,12,16,20];
+const PALM       = [0,5,9,13,17];
+let latestLandmarks = null;
+
+const hands = new Hands({locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`});
+hands.setOptions({
+  maxNumHands: 1,
+  modelComplexity: 0,
+  minDetectionConfidence: 0.6,
+  minTrackingConfidence: 0.5
+});
+
+hands.onResults(res => {
+  const lm = res.multiHandLandmarks && res.multiHandLandmarks[0];
+  latestLandmarks = lm || null;
+  if(!lm) return;
+
+  lastHandTime = performance.now();
+
+  const dx = lm[0].x-lm[9].x, dy = lm[0].y-lm[9].y;
+  const handSize = Math.max(0.06, Math.hypot(dx,dy));
+
+  let px=0, py=0;
+  for(const i of PALM){ px+=lm[i].x; py+=lm[i].y; }
+  px/=PALM.length; py/=PALM.length;
+
+  let spread = 0;
+  for(const i of FINGERTIPS) spread += Math.hypot(lm[i].x-px, lm[i].y-py);
+  spread = spread / FINGERTIPS.length / handSize;
+  ctl.openT = clamp01((spread - 0.72) / (1.55 - 0.72));
+
+  const pd = Math.hypot(lm[4].x-lm[8].x, lm[4].y-lm[8].y) / handSize;
+  ctl.pinchT = clamp01((0.42 - pd) / 0.24);
+  const mxPinch = 1-(lm[4].x+lm[8].x)/2, myPinch = (lm[4].y+lm[8].y)/2;
+  screenToWorld(mxPinch, myPinch, ctl.pinchPosT);
+
+  const mx = 1 - px;
+  ctl.rotYT = (mx - 0.5) * 2.6;
+  ctl.rotXT = (py - 0.5) * 1.5;
+
+  ctl.zoomT = 0.65 + clamp01((handSize - 0.14)/(0.42 - 0.14)) * 1.15;
+});
+
+
+
+function drawHand(){
+  hctx.clearRect(0,0,handCanvas.width,handCanvas.height);
+  const lm = latestLandmarks;
+  if(!lm) return;
+  const W = handCanvas.width, H = handCanvas.height, pr = Math.min(devicePixelRatio,2);
+
+  hctx.lineWidth = 1 * pr;
+  hctx.strokeStyle = 'rgba(220,232,255,0.28)';
+  hctx.beginPath();
+  for(const [a,b] of HAND_CONNECTIONS){
+    hctx.moveTo((1-lm[a].x)*W, lm[a].y*H);
+    hctx.lineTo((1-lm[b].x)*W, lm[b].y*H);
+  }
+  hctx.stroke();
+
+  hctx.fillStyle = 'rgba(235,243,255,0.75)';
+  hctx.shadowColor = 'rgba(140,180,255,0.9)';
+  hctx.shadowBlur = 6*pr;
+  for(const p of lm){
+    hctx.beginPath();
+    hctx.arc((1-p.x)*W, p.y*H, 2.1*pr, 0, Math.PI*2);
+    hctx.fill();
+  }
+  hctx.shadowBlur = 0;
+}
+
+
+
+const permEl = document.getElementById('permission');
+const hintEl = document.getElementById('hint');
+
+async function startCamera(){
+  try{
+    const cam = new Camera(video, {
+      onFrame: async () => { await hands.send({image: video}); },
+      width: 640, height: 480
+    });
+    await cam.start();
+    permEl.classList.add('hidden');
+    hintEl.classList.add('show');
+  }catch(e){
+    document.getElementById('cam-error').style.display = 'block';
+    console.error(e);
+  }
+}
+startCamera();
+
+
+function resize(){
+  const pr = Math.min(devicePixelRatio, 2);
+  renderer.setPixelRatio(pr);
+  renderer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth/innerHeight;
+  camera.updateProjectionMatrix();
+  handCanvas.width  = innerWidth * pr;
+  handCanvas.height = innerHeight * pr;
+  handCanvas.style.width  = innerWidth+'px';
+  handCanvas.style.height = innerHeight+'px';
+  uniforms.uPR.value = pr;
+}
+resize();
+addEventListener('resize', resize);
+
+const clock = new THREE.Clock();
+
+function animate(){
+  requestAnimationFrame(animate);
+  const dt = Math.min(clock.getDelta(), 0.05);
+  const t  = clock.elapsedTime;
+
+  const handLost = performance.now() - lastHandTime > 2000;
+  if(handLost){
+    ctl.openT = 0.5; ctl.pinchT = 0;
+    ctl.rotXT = 0;   ctl.rotYT  = 0;
+    ctl.zoomT = 1;
+    latestLandmarks = null;
+  }
+  statusEl.classList.toggle('tracking', !handLost);
+  statusTxt.textContent = handLost ? 'searching for hand' : 'hand locked';
+
+  ctl.open  = lerp(ctl.open,  ctl.openT,  LERP);
+  ctl.pinch = lerp(ctl.pinch, ctl.pinchT, LERP*1.8);
+  ctl.rotX  = lerp(ctl.rotX,  ctl.rotXT,  LERP*1.5);
+  ctl.rotY  = lerp(ctl.rotY,  ctl.rotYT,  LERP*1.5);
+  ctl.zoom  = lerp(ctl.zoom,  ctl.zoomT,  LERP*1.3);
+  ctl.pinchPos.lerp(ctl.pinchPosT, LERP*2.0);
+
+  const collapse = clamp01((0.42 - ctl.open) / 0.42);
+  const explode  = clamp01((ctl.open - 0.58) / 0.42);
+
+  uniforms.uTime.value     = t;
+  uniforms.uCollapse.value = collapse;
+  uniforms.uExplode.value  = explode;
+  uniforms.uPinch.value    = ctl.pinch * (1 - explode*0.5);
+  uniforms.uPinchPos.value.copy(ctl.pinchPos);
+  uniforms.uGlow.value     = 1.0 + explode*0.35 + ctl.pinch*0.2;
+
+  autoSpin += dt * 0.12;
+  planetGroup.rotation.y = autoSpin + ctl.rotY;
+  planetGroup.rotation.x = 0.28 + ctl.rotX;
+  const s = ctl.zoom;
+  planetGroup.scale.set(s,s,s);
+
+  starGroup.rotation.y += dt * 0.004;
+  starGroup.rotation.x += dt * 0.0015;
+
+  drawHand();
+  renderer.render(scene, camera);
+}
+animate();
+</script>
+</body>
+</html>
